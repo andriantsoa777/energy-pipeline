@@ -100,7 +100,31 @@ DATA_DIR=/chemin/vers/data uv run python -c "from energy_pipeline.config import 
 Sous PowerShell : `$env:DATA_DIR = 'C:\chemin\vers\data'`, puis lancer la commande
 Python. Retirer la surcharge avec `Remove-Item Env:DATA_DIR` si nécessaire.
 
-## Construire la table horaire
+## Pipeline complet (TP2)
+
+```text
+ingest -> validate -> transform -> validate -> save
+```
+
+Une seule commande construit la table `data/processed/energy_hourly.parquet` :
+
+```bash
+uv run python -m energy_pipeline.pipeline --source frozen          # copie figée, sans réseau
+uv run python -m energy_pipeline.pipeline --source api --days 10   # API ODRÉ et Open-Meteo
+```
+
+Le pipeline peut être relancé sans risque : une heure déjà présente est remplacée
+par la nouvelle valeur au lieu d'être dupliquée, donc deux exécutions donnent le
+même fichier qu'une seule.
+
+- `ingest.py` lit la copie figée ou interroge les API (avec `timeout` et
+  `raise_for_status()`).
+- `validate.py` contient deux schémas pandera : un pour la consommation brute, un
+  pour la table horaire finale (`strict=True`, timestamps UTC, uniques et triés).
+- `pipeline.py` enchaîne les étapes, écrit une ligne de log par étape et quitte
+  avec le code 1 sans rien enregistrer si une validation échoue.
+
+## Construire la table horaire à la main (TP1)
 
 Depuis la racine, exécuter ce code avec les fonctions du paquet (macOS/Linux) :
 
@@ -178,8 +202,13 @@ config.toml                       paramètres sans secrets
 pyproject.toml / uv.lock           dépendances et versions
 src/energy_pipeline/config.py     chargement de la configuration
 src/energy_pipeline/transform.py  nettoyage et jointure sans effets de bord
+src/energy_pipeline/ingest.py     lecture de la copie figée ou des API
+src/energy_pipeline/validate.py   schémas pandera (données brutes et table finale)
+src/energy_pipeline/pipeline.py   commande unique du pipeline
 tests/test_config.py              tests de configuration
 tests/test_transform.py           tests unitaires et contrôle des données figées
+tests/test_validate.py            acceptation et refus du schéma horaire
+tests/test_pipeline.py            pipeline hors ligne, idempotence, chemins, code 1
 notebooks/messy_notebook.ipynb     archive pédagogique, imports/chemins corrigés
 notebooks/exploration.ipynb        exploration utilisant les fonctions du paquet
 data/frozen/                      sources versionnées
@@ -279,6 +308,68 @@ il n'y a pas d'heure locale manquante ou ambiguë dans la clé de jointure.
 Le jour civil en France métropolitaine n'a, lui, que 23 heures à cette date ;
 ce n'est pas le même intervalle que la journée UTC du test. Convertir vers
 `Europe/Paris` seulement si une restitution en heure locale est souhaitée.
+
+## TP2 : réponses
+
+### Question 1 : la colonne `nature`
+
+- *Données temps réel* : valeurs publiées presque en direct, non vérifiées.
+- *Données consolidées* : valeurs revues et corrigées quelques semaines après.
+- *Données définitives* : valeurs finales, validées une fois par an par RTE.
+
+Pour un rapport, les données définitives sont les plus fiables. Dans la copie
+figée : 20 446 lignes définitives, 11 663 consolidées et 8 548 temps réel.
+
+### Question 2 : `NaN` dans les dernières heures météo
+
+L'archive Open-Meteo est construite à partir d'observations et de réanalyses
+publiées avec quelques jours de retard : pour les heures les plus récentes, la
+valeur n'existe pas encore. Dans `clean_weather`, la ligne
+`df.dropna(subset=["temperature_c"])` retire ces heures avant la jointure.
+
+### Question 3 : plage 500–15 000 MW
+
+Trop étroite (par exemple 2 600–7 700), elle rejetterait des valeurs réelles mais
+inhabituelles (vague de froid, canicule) et bloquerait le pipeline pour rien.
+Trop large (par exemple 0–1 000 000), elle laisserait passer des erreurs grossières
+comme une valeur en kW au lieu de MW ou un zéro dû à une panne de capteur.
+
+### Question 4 : `strict=True`
+
+Si l'API ajoute une colonne ou en renomme une, la table finale contient une colonne
+non décrite et la validation échoue tout de suite. Sans `strict=True`, une colonne
+renommée pourrait disparaître ou arriver vide sans que personne ne le remarque.
+
+### Question 5 : Parquet plutôt que CSV
+
+`pd.read_parquet(...).dtypes` donne `timestamp` en `datetime64[ns, UTC]` et les
+mesures en `float64`. Un CSV ne stocke que du texte : relu, le `timestamp` revient
+en `object` (chaîne) et il faut reparser les dates et le fuseau UTC. Parquet
+conserve les types, le fuseau horaire, et il est aussi plus compact.
+
+### Question 6 : ce que montrent les comptes de lignes
+
+Si l'étape `ingest` annonce 40 657 lignes de consommation mais `transform` n'en
+garde que quelques centaines, la jointure a presque tout perdu : par exemple une
+météo d'une autre période ou un décalage de fuseau horaire. De même, 0 ligne en
+`ingest` avec `--source api` signale une requête qui ne renvoie rien.
+
+### Exercice B et question 7 : idempotence
+
+`merge_with_existing` concatène l'ancien fichier et les nouvelles lignes, puis
+garde la **dernière** ligne de chaque `timestamp` (`drop_duplicates(keep="last")`)
+et trie par date. Les deux exécutions `frozen` donnent 18 190 lignes ; l'exécution
+`api` du 4 décembre 2026 a ajouté les heures récentes (18 310 lignes).
+
+On garde la nouvelle ligne car une même heure est d'abord publiée en *temps réel*,
+puis remplacée par une version *consolidée* puis *définitive*. La nouvelle valeur
+est donc plus corrigée que l'ancienne.
+
+### Vérifications de l'étape 7
+
+`data/processed/` n'apparaît pas dans `git status` car il est dans `.gitignore` :
+ce fichier se régénère avec une commande, il peut être gros et deviendrait
+obsolète dès que les sources changent.
 
 ## Rappel TP0 : `.gitignore`
 
