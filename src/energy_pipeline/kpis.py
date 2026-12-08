@@ -69,5 +69,5 @@ def longest_high_demand_streak(daily: pd.DataFrame, threshold_mw: float) -> int:
         return 0
     dates = pd.to_datetime(pd.Series(sorted(high)))
     # a new streak starts wherever the gap with the previous high day is not exactly one day
-    streak_id = (dates.diff() != pd.Timedelta(days=1)).cumsum()
+    streak_id = (dates.diff().dt.days != 1).cumsum()
     return int(streak_id.value_counts().max())

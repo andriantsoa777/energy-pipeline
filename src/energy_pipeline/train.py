@@ -10,6 +10,8 @@ import argparse
 import logging
 from itertools import combinations
 
+import matplotlib
+import matplotlib.pyplot as plt
 import mlflow
 import numpy as np
 import pandas as pd
@@ -19,6 +21,7 @@ from sklearn.dummy import DummyClassifier
 from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
+    ConfusionMatrixDisplay,
     adjusted_rand_score,
     davies_bouldin_score,
     f1_score,
@@ -27,6 +30,7 @@ from sklearn.metrics import (
     roc_auc_score,
     silhouette_score,
 )
+from sklearn.neighbors import KNeighborsClassifier
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
@@ -35,6 +39,7 @@ from energy_pipeline.config import PROJECT_ROOT, load_config
 from energy_pipeline.pipeline import OUTPUT_NAME
 
 logger = logging.getLogger("energy_pipeline")
+matplotlib.use("Agg")  # figures are written to files, never shown on screen
 
 TRACKING_URI = f"sqlite:///{(PROJECT_ROOT / 'mlflow.db').as_posix()}"
 CLASSIFIER_NAME = "high-demand-classifier"
@@ -42,7 +47,12 @@ CLUSTERING_NAME = "daily-profile-clusters"
 RANDOM_STATE = 42
 # MLflow saves scikit-learn models in a format that refuses to load unknown object types.
 # Tree-based models contain this one; we list it because we created these files ourselves.
-TRUSTED_TYPES = ["sklearn.tree._tree.Tree"]
+TRUSTED_TYPES = [
+    "sklearn.tree._tree.Tree",
+    # k-nearest neighbours (exercise D) store a search tree and a distance metric
+    "sklearn.neighbors._kd_tree.KDTree",
+    "sklearn.metrics._dist_metrics.EuclideanDistance64",
+]
 
 # name -> (estimator class, list of parameter sets to try)
 CLASSIFIER_GRID = {
@@ -61,6 +71,12 @@ CLASSIFIER_GRID = {
             {"n_estimators": 100, "learning_rate": 0.1, "random_state": RANDOM_STATE},
             {"n_estimators": 300, "learning_rate": 0.05, "random_state": RANDOM_STATE},
         ],
+    ),
+    # Exercise D: a fifth family. The scaler of the Pipeline matters a lot here, since
+    # distances would otherwise be dominated by the columns in MW.
+    "k_neighbors": (
+        KNeighborsClassifier,
+        [{"n_neighbors": 5, "weights": "uniform"}, {"n_neighbors": 15, "weights": "distance"}],
     ),
 }
 CLUSTER_COUNTS = [2, 3, 4, 5, 6]
@@ -83,6 +99,17 @@ def classification_metrics(y_true, y_pred, y_score) -> dict[str, float]:
     }
 
 
+def log_confusion_matrix(y_true, y_pred, title: str) -> None:
+    """Exercise E: save the confusion matrix of the test period as a picture of the run."""
+    display = ConfusionMatrixDisplay.from_predictions(
+        y_true, y_pred, display_labels=["ordinary", "high demand"], cmap="Blues", colorbar=False
+    )
+    display.ax_.set_title(title, fontsize=8)
+    display.figure_.tight_layout()
+    mlflow.log_figure(display.figure_, "confusion_matrix.png")
+    plt.close(display.figure_)
+
+
 def run_classification(hourly: pd.DataFrame, experiment: str = "high-demand-day") -> pd.DataFrame:
     """Train every model of the grid, one MLflow run each. Returns one row per run."""
     daily = kpis.daily_summary(hourly)
@@ -100,9 +127,8 @@ def run_classification(hourly: pd.DataFrame, experiment: str = "high-demand-day"
                     [("scale", StandardScaler()), ("model", estimator_class(**params))]
                 )
                 model.fit(x_train, y_train)
-                metrics = classification_metrics(
-                    y_test, model.predict(x_test), model.predict_proba(x_test)[:, 1]
-                )
+                y_pred = model.predict(x_test)
+                metrics = classification_metrics(y_test, y_pred, model.predict_proba(x_test)[:, 1])
                 mlflow.log_params({"model": name, **params})
                 mlflow.log_params(
                     {
@@ -114,6 +140,7 @@ def run_classification(hourly: pd.DataFrame, experiment: str = "high-demand-day"
                     }
                 )
                 mlflow.log_metrics(metrics)
+                log_confusion_matrix(y_test, y_pred, title=f"{name} {params}")
                 mlflow.sklearn.log_model(
                     model,
                     name="model",
