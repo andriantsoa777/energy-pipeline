@@ -131,6 +131,21 @@ def test_clean_weather_converts_sorts_deduplicates_and_drops_invalid_temperature
     assert_frame_equal(clean_weather(raw), result)
 
 
+def test_clean_weather_drops_negative_wind_speed():
+    raw = raw_weather(
+        [
+            ("2025-01-01T00:00:00Z", "9", "6", "75"),
+            ("2025-01-01T01:00:00Z", "10", "-3", "70"),
+            ("2025-01-01T02:00:00Z", "11", "0", "65"),
+            ("2025-01-01T03:00:00Z", "12", None, "60"),
+        ]
+    )
+    result = clean_weather(raw)
+    assert result["timestamp"].dt.hour.tolist() == [0, 2, 3]
+    assert result["wind_kmh"].iloc[:2].tolist() == [6.0, 0.0]  # zero wind is valid
+    assert result["wind_kmh"].isna().iloc[2]  # missing wind is kept
+
+
 def test_clean_weather_keeps_missing_wind_and_humidity():
     raw = raw_weather([("2025-01-01T01:00:00+01:00", "10", "invalide", None)])
     result = clean_weather(raw)
