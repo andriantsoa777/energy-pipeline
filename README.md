@@ -126,6 +126,38 @@ même fichier qu'une seule.
 - `pipeline.py` enchaîne les étapes, écrit une ligne de log par étape et quitte
   avec le code 1 sans rien enregistrer si une validation échoue.
 
+## Automatisation (TP3)
+
+Deux workflows GitHub Actions, dans `.github/workflows/` :
+
+| Workflow | Quand | Ce qu'il fait |
+| --- | --- | --- |
+| `tests.yml` (*tests*) | à chaque `push` sur n'importe quelle branche et à chaque pull request | `uv sync --locked`, puis `ruff check`, `ruff format --check` et `pytest` sur une machine Linux neuve |
+| `refresh.yml` (*refresh data*) | chaque jour à **05:17 UTC** (06:17 à Paris en hiver, 07:17 en été), ou à la main avec le bouton *Run workflow* | lance `python -m energy_pipeline.pipeline --source api --days 10`, puis commite `data/processed/energy_hourly.parquet` au nom de `github-actions[bot]` seulement si la table a changé |
+
+Où voir les résultats :
+
+- le badge *tests* en haut de ce README (vert = la dernière exécution sur `main` passe) ;
+- l'onglet **Actions** du dépôt GitHub : chaque exécution, chaque étape et son journal ;
+- l'historique des commits : les commits `Refresh data AAAA-MM-JJ` viennent du workflow
+  quotidien ; en cas d'échec (validation, API indisponible), GitHub envoie un e-mail et
+  rien n'est enregistré.
+
+`data/processed/energy_hourly.parquet` est désormais versionné (exception dans
+`.gitignore`) : le workflow quotidien le met à jour. Après une exécution planifiée,
+faire `git pull` avant de travailler (ou `git pull --rebase` si un `push` est refusé).
+
+Les modifications passent par une branche et une pull request : le check *tests* doit
+être vert avant la fusion dans `main`.
+
+### Clés d'API
+
+Aucune clé n'est nécessaire pour ODRÉ et Open-Meteo. Si une source en demande une :
+la mettre dans `.env` (ignoré par Git) sous la forme `DEMO_API_KEY=...`, lancer avec
+`uv run --env-file .env python ...`, et sur GitHub la déclarer dans
+*Settings > Secrets and variables > Actions*. Le code lit `os.environ` et s'arrête avec un
+message clair si la variable manque.
+
 ## Construire la table horaire à la main (TP1)
 
 Depuis la racine, exécuter ce code avec les fonctions du paquet (macOS/Linux) :
@@ -172,7 +204,8 @@ La consommation donne priorité aux données définitives, puis consolidées, pu
 temps réel, puis aux natures inconnues. À priorité égale, la première ligne est
 conservée. Les valeurs non numériques deviennent manquantes ; les heures sans
 consommation sont retirées. Pour la météo, les lignes sans température numérique
-sont retirées avant de garder la première ligne par timestamp ; le vent ou
+sont retirées, ainsi que celles dont le vent est négatif (TP3), avant de garder la
+première ligne par timestamp ; le vent ou
 l'humidité peuvent rester manquants.
 
 `validate="one_to_one"` interdit les timestamps dupliqués dans l'une des tables
@@ -214,7 +247,8 @@ tests/test_pipeline.py            pipeline hors ligne, idempotence, chemins, cod
 notebooks/messy_notebook.ipynb     archive pédagogique, imports/chemins corrigés
 notebooks/exploration.ipynb        exploration utilisant les fonctions du paquet
 data/frozen/                      sources versionnées
-data/processed/                   résultats régénérables, ignorés par Git
+data/processed/                   résultats régénérables ; seul energy_hourly.parquet est versionné (TP3)
+.github/workflows/                tests.yml (à chaque push) et refresh.yml (chaque matin)
 ```
 
 Lancer `uv run jupyter lab`, ouvrir `notebooks/exploration.ipynb` et choisir le
@@ -371,7 +405,97 @@ est donc plus corrigée que l'ancienne.
 
 `data/processed/` n'apparaît pas dans `git status` car il est dans `.gitignore` :
 ce fichier se régénère avec une commande, il peut être gros et deviendrait
-obsolète dès que les sources changent.
+obsolète dès que les sources changent. (Depuis le TP3, seule la table
+`energy_hourly.parquet` est versionnée, pour le workflow quotidien.)
+
+## TP3 : réponses
+
+### Question 1 : pourquoi `uv sync --locked` sur un serveur ?
+
+Sur le serveur, personne ne regarde ce qui s'installe. Sans `--locked`, uv pourrait
+résoudre de nouvelles versions et le serveur testerait d'autres paquets que ceux du
+portable : un test vert ne prouverait plus rien sur le code livré. Avec `--locked`, un
+`uv.lock` désynchronisé de `pyproject.toml` fait échouer le run tout de suite, au lieu
+de laisser passer silencieusement un environnement différent. Le run est reproductible :
+mêmes versions sur toutes les machines, aujourd'hui comme dans six mois.
+
+### Question 2 : ce que la machine GitHub aurait révélé dans le notebook
+
+1. Les **chemins absolus Windows** (`C:\Users\...`) : le fichier n'existe pas sur la
+   machine Linux, la lecture échoue immédiatement.
+2. **`import seaborn`** non déclaré : la machine n'installe que ce qui est dans
+   `pyproject.toml`/`uv.lock`, d'où un `ModuleNotFoundError`.
+
+(Plus généralement : l'ordre d'exécution des cellules et l'état caché du noyau n'existent
+pas sur une machine neuve.)
+
+### Question 3 : qu'est-ce qui a protégé `main` ?
+
+Le workflow *tests*, déclenché automatiquement par le `push` et par la pull request.
+Dans la PR #1, `.max()` a fait échouer `test_clean_consumption_averages_within_the_hour`
+(`assert np.int64(4000) == 3500.0`) et le contrôle des données figées
+(`[3483.0, 3466.0, 3288.0] == [3480.0, 3410.5, 3250.5]`). La PR affichait une croix
+rouge : l'erreur restait sur la branche `try-max` et n'a été fusionnée qu'après le
+retour à `.mean()` (check vert). Exercice A : PR #2, `clean_weather` retire les vents
+négatifs (test `test_clean_weather_drops_negative_wind_speed`).
+
+### Question 4 : relancer 10 jours chaque jour
+
+C'est l'**idempotence** construite au TP2 : `merge_with_existing` garde la dernière
+ligne de chaque `timestamp`, donc une heure déjà présente est remplacée, pas dupliquée.
+On prend 10 jours plutôt qu'un car (1) les valeurs *temps réel* sont corrigées ensuite
+(consolidées) et on récupère ces corrections, (2) la météo d'archive arrive avec
+quelques jours de retard, et (3) si un run échoue ou démarre en retard, ou si une API est
+en panne un jour, les jours suivants rattrapent le trou automatiquement.
+
+### Question 5 : « No new data. » plutôt qu'un commit vide
+
+Le second run lancé juste après le premier a affiché `No new data.` sans commit.
+Un commit par jour sans changement pollue l'historique (on ne voit plus quand les données
+ont vraiment changé), alourdit le dépôt, oblige à faire `git pull` pour rien et provoque
+des `push` refusés. Un commit n'apparaît que lorsque les données changent :
+l'historique documente les vraies mises à jour.
+
+### Question 6 : pourquoi Git ne convient pas aux grosses données
+
+1. Git garde **toutes les versions** de chaque fichier binaire : un Parquet de plusieurs
+   centaines de Mo modifié chaque jour fait exploser la taille du dépôt et le temps de
+   `clone` (GitHub refuse les fichiers de plus de 100 Mo).
+2. Git ne sait pas faire de diff ni de fusion utile sur un binaire et n'est pas fait
+   pour des écritures fréquentes et concurrentes : conflits, `push` refusés.
+
+Dans ce cas, on stocke les données dans un stockage objet (S3, GCS, MinIO) ou une base de
+données, et on ne versionne dans Git que le code et une référence aux données
+(DVC, Git LFS, ou un format de table versionnée comme Delta Lake/Iceberg).
+
+### Exercice B : échec de validation la nuit
+
+Sur la branche `break-validation`, la plage `in_range(500, 4000)` a fait échouer le run
+*refresh data* (croix rouge) avec :
+
+```text
+ERROR validation failed, nothing was saved. 960 problem(s), first ones:
+consommation in_range(500, 4000)        4812.0
+```
+
+Le pipeline a quitté avec le code 1 avant l'écriture : **rien n'a été enregistré ni
+commité**, la table de `main` est restée intacte. La branche a ensuite été supprimée.
+
+### Exercice C : un secret dans le journal
+
+Avec `print(len(os.environ['DEMO_API_KEY']))` le journal affiche `6`. Avec
+`echo $DEMO_API_KEY`, il affiche `***` : GitHub masque automatiquement la valeur des
+secrets dans les journaux. L'étape a été testée sur une branche temporaire, puis retirée.
+
+### Question 7 : une clé commitée puis supprimée
+
+Le commit qui contenait la clé reste dans l'historique Git : n'importe qui peut le
+consulter (`git log -p`, la page du commit sur GitHub, les clones et forks existants), et
+les robots qui scannent les dépôts publics l'ont peut-être déjà récupérée en quelques
+minutes. Supprimer le fichier ne retire que la version courante. La seule vraie
+solution est de **révoquer la clé et d'en générer une nouvelle** chez le fournisseur,
+puis de la placer dans `.env` / les secrets GitHub. Réécrire l'historique ne suffit pas :
+la clé a pu être copiée entre-temps.
 
 ## Rappel TP0 : `.gitignore`
 
