@@ -205,8 +205,7 @@ temps réel, puis aux natures inconnues. À priorité égale, la première ligne
 conservée. Les valeurs non numériques deviennent manquantes ; les heures sans
 consommation sont retirées. Pour la météo, les lignes sans température numérique
 sont retirées, ainsi que celles dont le vent est négatif (TP3), avant de garder la
-première ligne par timestamp ; le vent ou
-l'humidité peuvent rester manquants.
+première ligne par timestamp ; le vent ou l'humidité peuvent rester manquants.
 
 `validate="one_to_one"` interdit les timestamps dupliqués dans l'une des tables
 nettoyées : sinon, une jointure plusieurs-à-plusieurs pourrait multiplier les
@@ -249,6 +248,12 @@ notebooks/exploration.ipynb        exploration utilisant les fonctions du paquet
 data/frozen/                      sources versionnées
 data/processed/                   résultats régénérables ; seul energy_hourly.parquet est versionné (TP3)
 .github/workflows/                tests.yml (à chaque push) et refresh.yml (chaque matin)
+src/energy_pipeline/kpis.py       indicateurs journaliers (TP4, partie A)
+src/energy_pipeline/features.py   variables, découpage temporel, profils journaliers
+src/energy_pipeline/train.py      classification et clustering suivis avec MLflow
+src/energy_pipeline/describe_clusters.py  interprétation des clusters (exercice F)
+tests/test_kpis.py, test_features.py, test_train.py   tests du TP4
+reports/                          captures MLflow et figures des clusters
 ```
 
 Lancer `uv run jupyter lab`, ouvrir `notebooks/exploration.ipynb` et choisir le
@@ -496,6 +501,224 @@ minutes. Supprimer le fichier ne retire que la version courante. La seule vraie
 solution est de **révoquer la clé et d'en générer une nouvelle** chez le fournisseur,
 puis de la placer dans `.env` / les secrets GitHub. Réécrire l'historique ne suffit pas :
 la clé a pu être copiée entre-temps.
+
+## TP4 : trois produits à partir du pipeline
+
+```bash
+uv run python -m energy_pipeline.train classify        # classifieur « jour de forte demande »
+uv run python -m energy_pipeline.train cluster         # groupes de jours au profil semblable
+uv run python -m energy_pipeline.describe_clusters     # exercice F : figures dans reports/
+uv run mlflow ui --backend-store-uri sqlite:///mlflow.db   # http://127.0.0.1:5000
+```
+
+`mlflow.db`, `mlruns/` et `mlartifacts/` sont ignorés par Git : ce sont des résultats
+régénérables. Les captures demandées sont dans `reports/` :
+`mlflow_compare_classification.png` (comparaison des runs de classification),
+`mlflow_registered_model.png` et `mlflow_registered_model_version.png` (modèle enregistré
+`high-demand-classifier`, versions 1 et 2), ainsi que `clusters_k2.png` et `clusters_k4.png`.
+
+### Partie A : KPIs (`kpis.py`, `tests/test_kpis.py`)
+
+Sur la table rafraîchie par le TP3 (jusqu'au 7 décembre 2026) : **767 jours**,
+thermosensibilité de **174 MW par degré**, seuil de forte demande de **5 200 MW**, pic
+journalier le plus souvent à **19 h** (323 jours), puis 13 h (185) et 14 h (82).
+
+**Question 1.** En juillet, Paris est en UTC+2 : le jour UTC se termine à **02:00 heure
+locale** (et commence à 02:00 la veille). Un jour UTC mélange donc la fin de soirée d'un
+jour local avec la nuit suivante. Le « pic du soir » de 19-21 h locales tombe à
+17-19 h UTC ; l'heure de pointe serait décalée de 1 à 2 heures selon la saison, et elle
+sauterait d'une heure à chaque changement d'heure. Un indicateur destiné à des humains
+doit suivre le jour civil qu'ils vivent.
+
+**Question 2.** Un jour incomplet fausse surtout les **sommes** : `energy_gwh` (somme
+des heures) serait sous-estimée en proportion des heures manquantes, et `peak_mw` /
+`peak_hour` aussi si l'heure du pic manque. Les **moyennes et ratios** bougent peu :
+`mean_mw`, `mean_temperature_c` et `renewable_share` (rapport de deux sommes sur les
+mêmes heures) restent proches de la vraie valeur.
+
+**Question 3.** La région **échange** de l'électricité avec ses voisines : une partie de
+l'hydraulique ou du solaire produit en PACA est exportée, et une partie de l'électricité
+consommée est importée (en grande partie nucléaire de la vallée du Rhône). Le ratio
+production renouvelable / consommation n'est donc pas la composition de l'électricité
+consommée ; il peut même dépasser 100 % sans que les habitants consomment 100 %
+d'électricité renouvelable. L'avertissement doit figurer **à côté du chiffre** sur le
+tableau de bord (titre ou info-bulle de l'indicateur), et dans la docstring du KPI.
+
+**Exercice A.** Trois tests ajoutés : une journée d'été (1er juillet 2025) donne une seule
+ligne datée du 1er juillet ; une journée de 5 heures est retirée ; la thermosensibilité
+vaut 100 sur `[0, 5, 10, 25]` °C / `[5000, 4500, 4000, 9999]` MW. Le 4e jour (25 °C) est
+au-dessus du seuil de chauffage de 15 °C : il est exclu de la régression. Le 9 999 MW
+(climatisation ou valeur aberrante) ne peut donc pas tordre la pente du chauffage.
+
+**Exercice B.** Nouveau KPI `longest_high_demand_streak(daily, threshold_mw)` : le plus
+grand nombre de **jours consécutifs** au-dessus du seuil de forte demande. Un jour
+manquant interrompt la série au lieu de relier deux épisodes. Sur les données : **21
+jours** d'affilée. Pour un gestionnaire de réseau, une vague de froid longue est plus
+critique que des pics isolés. Test : `test_longest_high_demand_streak_counts_consecutive_days_only`.
+
+### Partie B : classifieur suivi avec MLflow (`features.py`, `train.py`)
+
+**Question 4.** `mean_mw` du jour **est** la cible : le jour de forte demande est défini
+par `mean_mw > seuil`. Le modèle n'aurait qu'à recopier ce seuil et obtiendrait un score
+parfait, mais au matin du jour on ne connaît pas encore cette moyenne : le modèle est
+inutilisable en production. C'est une **fuite de données** (*data leakage*, plus
+précisément une fuite de la cible).
+
+**Question 5.** Les jours voisins se ressemblent beaucoup (autocorrélation : une vague de
+froid dure plusieurs jours). Avec un tirage aléatoire, le modèle voit dans l'apprentissage
+le lundi et le mercredi d'une semaine froide, puis il est testé sur le mardi : il
+« reconnaît » la période au lieu de prédire. Le score est surestimé. En production, on
+prédit toujours un futur jamais vu : seul un découpage chronologique reproduit cette
+situation.
+
+**Question 6.** Le seuil (quantile 85 %) calculé sur toutes les données utiliserait les
+consommations de la période de test. L'information du futur influencerait la définition
+même des étiquettes d'apprentissage (fuite par le seuil). Dans la réalité, le seuil doit
+être fixé avant de connaître l'année testée.
+
+**Le cas des 150 jours.** La période de test va du **4 juin au 31 octobre 2026** :
+printemps tardif, été et début d'automne. Le seuil appris est d'environ 5 300 MW, alors que
+la moyenne journalière maximale de cette période n'est que de 5 105 MW. Il n'y a donc
+**aucun jour de forte demande** dans le test (pas d'hiver) et une seule classe : précision,
+rappel et F1 ne sont pas définis. D'où le `ValueError`.
+
+**Exercice C.** `tests/test_features.py` : décalages (premier jour = 8 janvier, `lag1` =
+7 janvier, `lag7` = 1er janvier), découpage chronologique, refus d'un test à une seule
+classe.
+
+**Lecture de `run_classification`.** Un run commence au `with mlflow.start_run(...)` et se
+termine à la sortie du bloc `with`. On enregistre les **paramètres** (`log_params` :
+modèle, hyperparamètres, seuil et dates), les **métriques** (`log_metrics` : f1,
+précision, rappel, AUC) et le **modèle** (`log_model`). Le modèle est un `Pipeline` qui
+contient le `StandardScaler` : la standardisation est apprise sur l'apprentissage seulement
+et elle est sauvegardée avec le modèle. Charger le modèle redonne exactement le même
+prétraitement, sans risque d'oublier de standardiser ou de le faire avec d'autres
+moyennes.
+
+Résultats (test du 8 décembre 2025 au 7 décembre 2026, seuil 5 227,9 MW) :
+
+| Modèle | Paramètres | F1 | AUC |
+| --- | --- | --- | --- |
+| baseline | `strategy=prior` | 0,000 | 0,500 |
+| logistic_regression | C = 0,1 / 1 / 10 | 0,753 / 0,843 / 0,857 | 0,986 / 0,994 / 0,997 |
+| random_forest | max_depth = 4 / None | 0,860 / **0,884** | 0,993 / 0,993 |
+| gradient_boosting | 100 × 0,1 / 300 × 0,05 | 0,833 / 0,847 | 0,993 / 0,992 |
+| k_neighbors (ex. D) | k = 5 uniforme / k = 15 distance | 0,727 / 0,493 | 0,948 / 0,968 |
+
+Modèle enregistré : `high-demand-classifier`, **random forest sans limite de profondeur**
+(F1 = 0,884).
+
+**Question 7.** La baseline sert de **point de référence** : elle prédit toujours la
+classe majoritaire (« jour ordinaire »). Un modèle ne vaut que par son écart avec elle. La
+garder dans MLflow prouve que les autres modèles apprennent vraiment quelque chose. Elle
+sert aussi de garde-fou : un modèle « sophistiqué » proche de 0,5 d'AUC ne ferait pas
+mieux que le hasard.
+
+**Question 8.** Les variables dominantes sont **`mean_mw_lag1`** (consommation de la
+veille, importance 0,32 dans la forêt, coefficient +5,4 en régression logistique) et la
+**température du jour** (0,24 ; coefficient −7,1). La consommation change peu d'un jour au
+suivant et dépend surtout du froid : prédire « demain sera fort si hier l'était et qu'il
+fait froid » est presque trivial. Le problème est donc **facile**, et une AUC de 0,99 ne
+prouve pas un modèle remarquable. Des questions plus difficiles et plus utiles : prévoir à
+**J+7** (sans la veille), prévoir la **valeur** du pic horaire en MW (régression), ou
+détecter les jours où la demande sera forte **alors que la veille ne l'était pas**
+(changement de régime).
+
+**Question 9.** Dans trois mois, la table aura grandi et le même code donnera une autre
+période de test et un autre seuil. Ces paramètres disent **sur quelles données** chaque
+score a été obtenu. Ils permettent de reproduire le run, de savoir si deux runs sont
+comparables (même période, même seuil) et de comprendre une baisse de score (dérive des
+données plutôt que modèle moins bon).
+
+**Exercice D.** Famille `k_neighbors` ajoutée (k = 5 uniforme, k = 15 pondéré par la
+distance). Ses arbres de recherche (`KDTree`, `EuclideanDistance64`) ont dû être ajoutés
+à `TRUSTED_TYPES`, sinon `log_model` refuse de les sauvegarder. Les KNN restent moins bons
+que la forêt. Une deuxième exécution enregistre une **version 2** de
+`high-demand-classifier` : même famille (random forest) et même F1, mais **pas le même
+run** (run `500d7d5d…` pour la v2, `a6215c3d…` pour la v1). Chaque exécution crée de
+nouveaux runs ; le registre garde la trace de chaque modèle et de son run d'origine.
+
+**Exercice E.** Chaque run contient `confusion_matrix.png` (onglet *Artifacts*), créé par
+`log_confusion_matrix` avec `ConfusionMatrixDisplay.from_predictions` puis
+`mlflow.log_figure`.
+
+### Partie C : clustering suivi de la même façon
+
+| Algorithme | k | Silhouette | Davies-Bouldin | Stabilité (ARI) | Plus petit groupe |
+| --- | --- | --- | --- | --- | --- |
+| kmeans | 2 | **0,408** | 0,936 | 0,995 | 352 |
+| kmeans | 3 | 0,313 | 1,189 | 1,000 | 225 |
+| kmeans | 4 | 0,321 | 1,089 | 0,956 | 117 |
+| kmeans | 5 | 0,283 | 1,202 | 0,975 | 122 |
+| kmeans | 6 | 0,285 | 1,131 | 0,961 | 92 |
+| gaussian_mixture | 2 | 0,403 | 0,949 | 1,000 | 378 |
+| gaussian_mixture | 3 | 0,305 | 1,195 | 0,957 | 205 |
+| gaussian_mixture | 4 | 0,318 | 1,086 | 1,000 | 116 |
+| gaussian_mixture | 5 | 0,276 | 1,235 | 0,993 | 120 |
+| gaussian_mixture | 6 | 0,243 | 1,261 | **0,714** | 103 |
+
+Modèle enregistré : `daily-profile-clusters`, **k-means k = 2** (silhouette 0,408).
+
+**Question 10.**
+- **Silhouette** (entre −1 et 1, **élevée** = mieux) : chaque jour est-il plus proche de son
+  groupe que du groupe voisin ? Mesure la séparation des groupes.
+- **Davies-Bouldin** (≥ 0, **faible** = mieux) : rapport entre la dispersion interne des
+  groupes et la distance entre leurs centres.
+- **Stabilité ARI** (**élevée**, 1 = mêmes groupes à chaque fois) : les groupes
+  survivent-ils à un autre point de départ ?
+- **Taille du plus petit groupe** (**pas trop petite**) : un groupe de quelques jours
+  correspond à des anomalies, pas à un « type de journée ».
+
+**Question 11.** Une stabilité de 0,4 signifie que, relancé avec une autre graine,
+l'algorithme range les jours dans des groupes très différents : les groupes sont un
+**artefact de l'initialisation**, pas une structure des données. Un rapport qui décrit
+« le groupe 3 » décrirait un groupe qui n'existerait plus au prochain calcul. Ce n'est
+ni reproductible ni vérifiable. La silhouette ne note qu'**une** exécution. Ici, la
+mixture gaussienne k = 6 (stabilité 0,71) est dans ce cas.
+
+**Question 12.** Non. La silhouette favorise les découpages grossiers et bien séparés :
+k = 2 coupe simplement l'année en « hiver » et « été ». C'est vrai mais peu
+informatif : la température en dit autant. Un découpage plus fin, un peu moins bien noté,
+peut être bien plus utile (k = 4 isole les week-ends, voir exercice F). Les métriques
+servent à **éliminer** les mauvais candidats. Le **choix final revient à l'humain qui
+connaît le métier et l'usage** (ici l'exploitant du réseau, avec l'analyste), selon que
+les groupes sont interprétables et utiles pour la décision.
+
+**Exercice F : que sont les clusters ?** (`describe_clusters.py`, figures `reports/clusters_k2.png`
+et `reports/clusters_k4.png`)
+
+*k = 2 (modèle enregistré)*
+
+| Cluster | Jours | Mois | Profil | Nom proposé |
+| --- | --- | --- | --- | --- |
+| 0 | 412 | novembre → avril | creux de nuit modéré, bosse le matin, creux vers 16-17 h, **pic du soir à 19 h** | « journée d'hiver (chauffage et éclairage le soir) » |
+| 1 | 352 | juin → septembre (et une partie de mai et d'octobre) | creux de nuit profond, **gros plateau de 12 h à 15 h** | « journée d'été (climatisation l'après-midi) » |
+
+Semaine et week-end se répartissent pareil (54 % / 46 %) : k = 2 ne sépare que les saisons.
+
+*k = 4 (run k-means k = 4)*
+
+| Cluster | Jours | Quand | Nom proposé |
+| --- | --- | --- | --- |
+| 0 | 192 | juin → septembre | « journée d'été chaude » : pic de 14 h, le plus marqué |
+| 1 | 117 | 50 % des week-ends, 2 % des jours de semaine, toute l'année | « week-end / jour férié » : réveil tardif, pas de rampe à 7-8 h |
+| 2 | 259 | novembre → mars | « jour d'hiver » : profil plat en journée, pic du soir à 19 h |
+| 3 | 196 | semaine d'avril-mai et de septembre-novembre | « jour ouvré de mi-saison » : rampe matinale et midi marqués, sans chauffage ni climatisation forts |
+
+**Choix pour un exploitant du réseau : k = 4.** Il reste stable (ARI 0,96, plus petit groupe
+de 117 jours), et il sépare ce qui compte pour piloter le réseau : la saison
+(chauffage ou climatisation) **et** le type de jour (le week-end supprime la rampe du matin).
+k = 2 ne dit que « hiver ou été », que l'exploitant sait déjà par le calendrier.
+
+**Exercice G.** `run_clustering` compare deux algorithmes, `kmeans` et `gaussian_mixture`
+(covariance diagonale), avec un paramètre `model` journalisé et des noms de run
+`kmeans_k4`, `gaussian_mixture_k4`… La mixture gaussienne donne des résultats proches,
+mais elle devient instable à k = 6. Certains algorithmes, comme `AgglomerativeClustering`
+ou DBSCAN, n'ont **pas de `predict`** : ils étiquettent seulement les jours vus pendant
+l'apprentissage. Pour classer **demain** dans un groupe, il faudrait tout réentraîner
+(groupes et numéros pouvant changer) ou ajouter un second modèle, par exemple un plus
+proche centroïde ou un classifieur entraîné sur les étiquettes. C'est pourquoi les deux
+algorithmes retenus ici ont un `predict`.
 
 ## Rappel TP0 : `.gitignore`
 
