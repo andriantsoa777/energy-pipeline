@@ -1,5 +1,7 @@
 # energy-pipeline
 
+![tests](https://github.com/andriantsoa777/energy-pipeline/actions/workflows/tests.yml/badge.svg)
+
 Ce projet nettoie la consommation et la production électriques en
 Provence-Alpes-Côte d'Azur, puis les joint à la météo de Marseille dans une table
 horaire UTC reproductible.
