@@ -1,0 +1,74 @@
+{
+  "generated_at": "2026-12-10T13:14:41+00:00",
+  "rows": 18454,
+  "freshness": {
+    "last_timestamp": "2026-12-09T23:00:00+00:00",
+    "age_hours": 14.2,
+    "ok": true
+  },
+  "completeness": {
+    "expected_hours": 720,
+    "missing_hours": 0,
+    "missing_share": 0.0,
+    "ok": true
+  },
+  "reference_period": [
+    "2025-11-10 00:00:00+00:00",
+    "2025-12-09 23:00:00+00:00"
+  ],
+  "current_period": [
+    "2026-11-10 00:00:00+00:00",
+    "2026-12-09 23:00:00+00:00"
+  ],
+  "drift": {
+    "consumption_mw": {
+      "score": 0.4316,
+      "threshold": 0.1,
+      "drifted": true
+    },
+    "temperature_c": {
+      "score": 0.3841,
+      "threshold": 0.1,
+      "drifted": true
+    },
+    "wind_kmh": {
+      "score": 0.3413,
+      "threshold": 0.1,
+      "drifted": true
+    },
+    "humidity_pct": {
+      "score": 0.3374,
+      "threshold": 0.1,
+      "drifted": true
+    },
+    "solar_mw": {
+      "score": 0.0324,
+      "threshold": 0.1,
+      "drifted": false
+    }
+  },
+  "classifier_performance": {
+    "period": [
+      "2026-11-10",
+      "2026-12-09"
+    ],
+    "days": 30,
+    "high_demand_days": 4,
+    "predicted_high_demand_days": 3,
+    "precision": 0.6667,
+    "recall": 0.5,
+    "card_precision": 0.9744,
+    "card_recall": 0.8085,
+    "model_version": 2
+  },
+  "cluster_shares": {
+    "reference": {
+      "0": 0.931,
+      "1": 0.069
+    },
+    "current": {
+      "0": 0.7931,
+      "1": 0.2069
+    }
+  }
+}
