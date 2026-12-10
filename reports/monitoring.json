@@ -1,9 +1,9 @@
 {
-  "generated_at": "2026-12-10T13:16:10+00:00",
+  "generated_at": "2026-12-10T20:56:11+00:00",
   "rows": 18454,
   "freshness": {
     "last_timestamp": "2026-12-09T23:00:00+00:00",
-    "age_hours": 14.3,
+    "age_hours": 21.9,
     "ok": true
   },
   "completeness": {
