@@ -186,6 +186,40 @@ L'application ne lit que des fichiers versionnés :
 Le thème est dans `.streamlit/config.toml`. Le test `tests/test_app.py` vérifie qu'elle
 démarre sans erreur.
 
+## Monitoring (TP6)
+
+```bash
+uv run python -m energy_pipeline.monitoring           # écrit reports/monitoring.html et .json
+uv run python -m energy_pipeline.monitoring --check   # idem, code de sortie 1 si un contrôle échoue
+```
+
+**Ce qui est surveillé** (`src/energy_pipeline/monitoring.py`), sur la table horaire :
+
+| Contrôle | Question | Seuil d'alerte | Bloquant ? |
+| --- | --- | --- | --- |
+| Fraîcheur | la dernière ligne est-elle récente ? | plus de **72 heures** | **oui** |
+| Complétude | manque-t-il des heures sur les 30 derniers jours ? | plus de **2 %** des heures (plus de 14 h sur 720) | **oui** |
+| Dérive | les 30 derniers jours ressemblent-ils aux mêmes jours un an plus tôt ? | distance de Wasserstein normalisée > 0,1, par colonne (`consumption_mw`, `temperature_c`, `wind_kmh`, `humidity_pct`, `solar_mw`) | non : signalée seulement |
+| Classifieur | précision et rappel sur les 30 derniers jours, à côté de ceux de la fiche du modèle | (aucun seuil : peu de jours forts en 30 jours) | non |
+| Clustering | part de chaque type de journée, période récente et même période un an plus tôt | (aucun seuil) | non |
+
+**Où voir les résultats.** `reports/monitoring.json` (résumé court, commité chaque matin
+par le workflow), l'onglet *Monitoring* de l'application, et la page complète d'Evidently
+`reports/monitoring.html` (non versionnée, trop lourde) : localement, ou dans l'artefact
+`monitoring-report` de chaque exécution de *refresh data* (conservé 14 jours).
+
+**Ce que veut dire une exécution rouge.** Chaque matin, *refresh data* lance le pipeline
+puis `monitoring --check`. Si l'exécution est rouge à l'étape *Monitor the data*, les
+données sont **périmées** (plus de 72 h : l'API ne répond plus, le pipeline échoue, ou le
+workflow n'a pas tourné) ou **incomplètes** (plus de 2 % d'heures manquantes sur 30
+jours). La ligne `CHECK FAILED` du journal donne la raison. La page Evidently et le
+résumé JSON sont quand même conservés (`if: always()`). Une dérive seule ne rend jamais
+l'exécution rouge.
+
+**Qui est prévenu.** GitHub envoie un e-mail au propriétaire du workflow (le compte qui a
+modifié en dernier la planification `cron`, ici le propriétaire du dépôt). L'application
+affiche aussi un bandeau rouge dès que les données ont plus de 72 heures.
+
 ## Construire la table horaire à la main (TP1)
 
 Depuis la racine, exécuter ce code avec les fonctions du paquet (macOS/Linux) :
@@ -840,6 +874,167 @@ relancée depuis une copie neuve du dépôt (`git clone` puis `uv sync`) : les q
 fonctionnent, sans « No model yet ». Le workflow *refresh data* lancé à la main a commité
 `Refresh data 2026-12-10` ; après `git pull`, le bandeau indique des données jusqu'au
 9 décembre 2026 à 23:00 UTC.
+
+## TP6 : monitoring
+
+Fichiers : `src/energy_pipeline/monitoring.py` (plus les exercices C et D),
+`tests/test_monitoring.py` (9 tests), `.github/workflows/refresh.yml` (étapes de
+monitoring), `.gitignore` (`reports/monitoring.html`), `reports/monitoring.json`.
+
+Résultat du 10 décembre 2026 (table jusqu'au 9 décembre 23:00 UTC, 18 454 lignes) :
+fraîcheur **14 h** (ok), **0 heure manquante** sur 720 (ok). Période récente du 10 novembre
+au 9 décembre 2026, référence du 10 novembre au 9 décembre 2025.
+
+| Colonne | Score (Wasserstein normalisé) | Seuil | Dérive | Moyenne 2025 → 2026 |
+| --- | --- | --- | --- | --- |
+| `consumption_mw` | 0,432 | 0,1 | oui | 4 891 → 4 590 MW |
+| `temperature_c` | 0,384 | 0,1 | oui | 10,1 → 11,7 °C |
+| `wind_kmh` | 0,341 | 0,1 | oui | 17,1 → 14,0 km/h |
+| `humidity_pct` | 0,337 | 0,1 | oui | 75,3 → 79,3 % |
+| `solar_mw` | 0,032 | 0,1 | non | 230 → 232 MW |
+
+Le workflow *refresh data* lancé à la main avec l'étape de monitoring est vert
+([exécution 48554303527](https://github.com/andriantsoa777/energy-pipeline/actions/runs/48554303527)) :
+l'artefact `monitoring-report` (1,2 Mo) est téléchargeable, et le bot a commité
+`reports/monitoring.json` (`Refresh data 2026-12-10`). Après `git pull`, l'onglet
+*Monitoring* de l'application affiche le tableau de dérive.
+
+**Question 1.** Avec les **30 jours précédents** (11 octobre → 9 novembre 2026), on
+compare un mois encore doux à un début d'hiver : température moyenne 15,0 °C contre
+11,7 °C, consommation 3 774 MW contre 4 590 MW (+22 %). La dérive serait signalée **chaque
+automne** (et chaque printemps, en sens inverse) pour la seule raison que les saisons
+changent : une fausse alarme garantie deux fois par an, qui apprendrait à tout le monde à
+l'ignorer. Avec **tout l'historique** comme référence, on compare un mois d'une seule
+saison au mélange de toutes les saisons : 30 jours de décembre ne ressemblent jamais à une
+année entière. La dérive serait signalée **presque toute l'année**, sauf peut-être aux
+intersaisons, dont la distribution est proche de la moyenne annuelle. Dans les deux cas,
+le contrôle mesure le calendrier, pas un changement réel des données.
+
+**Question 2.** Trois questions différentes :
+- **Combien de degrés ?** Dans la page Evidently, la distribution de `temperature_c` est
+  décalée vers la droite. La moyenne passe de **10,1 °C** (novembre-décembre 2025) à
+  **11,7 °C** (2026) : **environ 1,6 °C** de plus cette année. Le score 0,384 est cet écart
+  exprimé en écarts-types (0,38 × ≈ 4 °C ≈ 1,6 °C). Avec un seuil de 0,1, un dixième
+  d'écart-type (0,4 °C) suffit à déclencher l'alerte, ce que la variabilité normale d'une
+  année à l'autre dépasse facilement.
+- **Le pipeline est-il cassé ?** **Non.** Les contrôles qui concernent le pipeline sont
+  verts : données de moins de 14 h, aucune heure manquante, et la validation pandera
+  (plages, types, unicité) passe à chaque exécution. Les valeurs restent plausibles et
+  cohérentes entre elles : un automne plus chaud fait baisser la consommation (−6 %),
+  comme le prévoit la thermosensibilité. Le solaire, qui dépend surtout de la durée du
+  jour (identique d'une année sur l'autre), ne dérive pas. Une panne donnerait plutôt des
+  valeurs constantes, nulles, dans une autre unité, ou des heures manquantes.
+- **Le modèle de l'an dernier est-il encore valable ?** La dérive des entrées ne suffit
+  pas à répondre : le modèle a appris une **relation** (froid et consommation de la
+  veille → jour fort), et un automne plus doux reste dans le domaine qu'il a vu. Il faut
+  mesurer sa performance sur les jours dont on connaît maintenant la vérité
+  (exercice C) : sur les 30 derniers jours, 4 jours forts, 3 prédits, précision 0,67 et
+  rappel 0,50, contre 0,97 et 0,81 sur la fiche. C'est plus bas, mais sur 4 jours
+  seulement (2 jours manqués et 1 fausse alerte) : ce n'est pas encore une preuve. On
+  surveille cet écart sur tout l'hiver et on réentraîne s'il se confirme (et le seuil de
+  5 228 MW, fixé sur 2024-2025, doit aussi être revu si le niveau de consommation baisse
+  durablement).
+
+**Question 3.** Des données **périmées** ou **incomplètes** sont toujours une panne du
+pipeline (API indisponible, workflow arrêté, trou dans la table) : il y a quelque chose à
+réparer, et les chiffres affichés sont faux. Une **dérive**, au contraire, décrit le plus
+souvent le monde réel (météo différente d'une année à l'autre, sobriété énergétique) : les
+données sont justes. La rendre bloquante ferait passer le workflow au rouge presque tous
+les jours (4 colonnes sur 5 aujourd'hui), ce qui crée de la fatigue d'alerte, et on
+finirait par ignorer aussi les vraies pannes. C'est un signal à examiner, pas une erreur.
+Je la rendrais bloquante dans deux cas : (1) une dérive **impossible physiquement**, qui
+trahit un bug plutôt que la météo : score très élevé (par exemple distance > 1 écart-type
+sur `consumption_mw`, soit un changement d'unité ou de source, ou une colonne devenue
+constante) ; (2) quand un modèle prend des **décisions automatiques** à partir de ces
+colonnes : on bloquerait alors la publication des prédictions ou un réentraînement
+automatique tant qu'un humain n'a pas vérifié que les nouvelles entrées sont valides.
+
+**Question 4.** Sans `method=DRIFT_METHOD`, Evidently choisit seul : avec 720 lignes
+(moins de 1 000), il prend le **test de Kolmogorov-Smirnov** (`K-S p_value`, seuil 0,05).
+Le score devient une **p-value**, et la dérive correspond à une p-value **inférieure** au
+seuil. Résultat obtenu : p-value **0,0** pour `consumption_mw`, `temperature_c`,
+`wind_kmh` et `humidity_pct`, **0,0056** pour `solar_mw`. La page Evidently annonce 5
+colonnes en dérive sur 5. Mais la ligne `drifted = value > threshold` donnerait
+`0,0 > 0,05` → **faux** pour toutes les colonnes : le résumé JSON, l'application et le
+journal diraient « aucune dérive » au moment exact où tout dérive. Le sens du test est
+inversé. De plus, ce choix dépend du nombre de lignes : au-delà de 1 000 (par exemple
+`CURRENT_DAYS = 60`), Evidently repasse à Wasserstein, et la signification du score
+changerait sans que personne ne s'en aperçoive. L'argument a été remis.
+
+**Question 5.** Sans `if: always()`, quand `monitoring --check` échoue, GitHub saute toutes
+les étapes suivantes. On perdrait, le jour même où l'on en a besoin : (1) la **page
+Evidently** (artefact `monitoring-report`), qui sert à comprendre ce qui s'est passé ;
+(2) le **commit de `reports/monitoring.json`**, donc l'onglet *Monitoring* de
+l'application continuerait d'afficher le résumé d'hier, où tout allait bien, et
+l'historique Git ne garderait aucune trace de l'incident ; (3) le **commit de la table** :
+les heures que le pipeline a bien récupérées (par exemple si seules quelques heures
+manquent) seraient jetées, alors qu'elles sont valides.
+
+**Question 6.** Pour un workflow planifié, GitHub prévient **une seule personne** : le
+compte qui a modifié en dernier la ligne `cron` du fichier (ou qui a lancé l'exécution à
+la main). Les autres membres du groupe ne reçoivent rien et peuvent travailler plusieurs
+jours avec des données périmées. Pour que tout le groupe le sache :
+- ajouter au workflow une étape `if: failure()` qui **ouvre une issue GitHub**
+  (`gh issue create --title "Refresh failed $(date -u +%F)" --assignee ...`) en assignant
+  ou mentionnant tous les membres : tout le monde reçoit une notification et l'issue garde
+  la trace de l'incident jusqu'à sa résolution ;
+- ou envoyer un message sur le **canal du groupe** (Discord, Slack, Teams) par un webhook
+  dont l'adresse est un secret GitHub (`secrets.ALERT_WEBHOOK`) ;
+- et demander à chaque membre de **suivre le dépôt** (*Watch* > *Custom* > *Actions*), puis
+  désigner dans le README la personne de garde chaque semaine.
+
+**Exercice A.** Six tests ajoutés dans `tests/test_monitoring.py`, en plus de celui du
+sujet :
+- `test_freshness_fails_when_last_row_is_nine_days_old` : âge de 216 h, `ok` faux ;
+- `test_completeness_counts_two_missing_days_near_the_end` : table de 40 jours, deux jours
+  retirés près de la fin → **48 heures manquantes** sur 720 (6,7 %), `ok` faux ;
+- `test_completeness_ok_when_nothing_is_missing` : 0 heure manquante, `ok` vrai ;
+- `test_failed_checks_one_message_when_only_freshness_fails` : **un seul message**, qui
+  commence par `data is stale` ;
+- `test_failed_checks_nothing_when_only_drift_is_flagged` : **aucun message** quand seule
+  la dérive est signalée ;
+- `test_failed_checks_two_messages_when_stale_and_incomplete` : deux messages.
+
+Deux autres tests vérifient que la référence est la même période décalée de 365 jours,
+et le calcul des parts de clusters (exercice D) avec un faux modèle.
+
+**Étape 3 : déclencher une alerte.** En retirant les 7 derniers jours :
+`{'last_timestamp': '2026-12-02T22:00:00+00:00', 'age_hours': 183.3, 'ok': False}` et
+`['data is stale: last row is 183.3 h old']`.
+
+**Exercice B.** En retirant trois jours au milieu du dernier mois (du 22 au 24 novembre
+2026) : fraîcheur **ok** (14,3 h, la dernière ligne est toujours là), complétude **en
+échec** : 72 heures manquantes sur 720 (10 %), message `72 hours missing in 30 days`.
+C'est **le contrôle de complétude** qui détecte le trou. La fraîcheur seule ne l'aurait
+**pas vu** : elle ne regarde que la dernière ligne, et un trou au milieu laisse la fin de
+la table intacte. C'est exactement ce qui arrive si le workflow ne tourne pas pendant plus
+de 10 jours (il ne recharge que les 10 derniers jours) : le trou ne se comble jamais.
+
+**Exercice C (classification).** `classifier_performance` charge le classifieur exporté
+(`models/high-demand-classifier.joblib`), reconstruit les variables des 30 derniers
+jours, les étiquette avec le seuil de la fiche (la vraie consommation d'hier est connue ce
+matin), et ajoute à `monitoring.json` la précision et le rappel à côté de ceux de la
+fiche. Résultat (10 novembre → 9 décembre 2026) : 4 jours forts réels, 3 prédits,
+**précision 0,67** (fiche 0,97) et **rappel 0,50** (fiche 0,81). C'est nettement plus bas,
+mais calculé sur 4 jours positifs seulement : un jour de plus ou de moins change le rappel
+de 0,25. Ce contrôle n'est pas bloquant. Pour le rendre bloquant, il faudrait une fenêtre
+plus longue (tout l'hiver) ou un nombre minimal de jours forts avant de comparer.
+
+**Exercice D (clustering).** `cluster_shares` classe chaque journée complète des deux
+périodes avec le modèle exporté et ajoute la part de chaque groupe à `monitoring.json` :
+
+| Type de journée | 10 nov. → 9 déc. 2025 | 10 nov. → 9 déc. 2026 |
+| --- | --- | --- |
+| 0 : journée d'hiver (pic du soir) | 93,1 % | 79,3 % |
+| 1 : journée d'été (plateau l'après-midi) | 6,9 % | 20,7 % |
+
+Un jour sur cinq de cet automne a encore un profil « d'été ». C'est cohérent avec la
+question 2 (automne plus chaud de 1,6 °C) : le chauffage a démarré plus tard. Le modèle
+reste utilisable, mais c'est le premier indicateur qui bougerait si les habitudes de
+consommation changeaient durablement.
+
+Ces résultats s'affichent aussi dans l'onglet *Monitoring* de l'application (indicateurs
+du classifieur et parts des types de journée).
 
 ## Rappel TP0 : `.gitignore`
 

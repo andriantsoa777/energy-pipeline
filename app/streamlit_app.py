@@ -293,3 +293,48 @@ with tab_monitoring:
                 "drifted": st.column_config.CheckboxColumn("drifted"),
             },
         )
+
+        performance = summary.get("classifier_performance")
+        if performance:
+            st.subheader("The classifier on the last 30 days")
+            col1, col2, col3 = st.columns(3)
+            col1.metric(
+                "High-demand days (true / predicted)",
+                f"{performance['high_demand_days']} / {performance['predicted_high_demand_days']}",
+                border=True,
+            )
+            col2.metric(
+                "Precision (recent vs model card)",
+                f"{performance['precision']:.2f} vs {performance['card_precision']:.2f}",
+                border=True,
+            )
+            col3.metric(
+                "Recall (recent vs model card)",
+                f"{performance['recall']:.2f} vs {performance['card_recall']:.2f}",
+                border=True,
+            )
+            st.caption(
+                f"Days {performance['period'][0]} to {performance['period'][1]}, labelled "
+                "the next morning with the threshold of the model card. With only a few "
+                "high-demand days in 30 days, one error moves these scores a lot."
+            )
+
+        shares = summary.get("cluster_shares")
+        if shares:
+            st.subheader("Share of each type of day")
+            table = pd.DataFrame(
+                {
+                    "Same days one year earlier": shares["reference"],
+                    "Last 30 days": shares["current"],
+                }
+            ).fillna(0.0)
+            table.index = [cluster_name(int(label)) for label in table.index]
+            st.dataframe(
+                table,
+                column_config={
+                    column: st.column_config.ProgressColumn(
+                        column, format="percent", min_value=0, max_value=1
+                    )
+                    for column in table.columns
+                },
+            )
