@@ -158,6 +158,34 @@ la mettre dans `.env` (ignoré par Git) sous la forme `DEMO_API_KEY=...`, lancer
 *Settings > Secrets and variables > Actions*. Le code lit `os.environ` et s'arrête avec un
 message clair si la variable manque.
 
+## Application (TP5)
+
+Une application web Streamlit affiche les trois produits du TP4 (indicateurs, jour de forte
+demande, types de journée) et l'état des données. Elle se lance avec **une seule commande**,
+depuis la racine du dépôt :
+
+```bash
+uv run streamlit run app/streamlit_app.py      # conda : streamlit run app/streamlit_app.py
+```
+
+Le navigateur s'ouvre sur <http://localhost:8501> (sinon, ouvrir l'adresse à la main ;
+`--server.port 8502` si le port est occupé). Arrêt : `Ctrl+C` dans le terminal.
+
+| Onglet | Contenu |
+| --- | --- |
+| *Indicators* | pic, énergie du dernier jour, thermosensibilité, part renouvelable régionale, plus longue série de jours de forte demande, avec la définition de chaque chiffre ; deux graphiques |
+| *High-demand day* | probabilité pour un jour saisi dans un formulaire, décision selon un seuil réglable, prédictions en lot depuis un CSV (téléchargeables) |
+| *Types of day* | profils moyens des deux types de journée (hiver / été), leur répartition par mois, le type d'un jour donné |
+| *Monitoring* | lignes, âge de la dernière ligne, heures manquantes, tableau de dérive (`reports/monitoring.json`) |
+
+L'application ne lit que des fichiers versionnés :
+`data/processed/energy_hourly.parquet` (table horaire), `models/*.joblib` et
+`models/*.json` (modèles et leurs fiches, produits par
+`uv run python -m energy_pipeline.export_models` à partir du registre MLflow local), et
+`reports/monitoring.json`. Elle ne calcule rien qui ne soit déjà une fonction de `src/`.
+Le thème est dans `.streamlit/config.toml`. Le test `tests/test_app.py` vérifie qu'elle
+démarre sans erreur.
+
 ## Construire la table horaire à la main (TP1)
 
 Depuis la racine, exécuter ce code avec les fonctions du paquet (macOS/Linux) :
@@ -719,6 +747,99 @@ l'apprentissage. Pour classer **demain** dans un groupe, il faudrait tout réent
 (groupes et numéros pouvant changer) ou ajouter un second modèle, par exemple un plus
 proche centroïde ou un classifieur entraîné sur les étiquettes. C'est pourquoi les deux
 algorithmes retenus ici ont un `predict`.
+
+## TP5 : l'application
+
+Fichiers : `src/energy_pipeline/export_models.py`, `models/` (deux modèles et leurs
+fiches), `app/streamlit_app.py`, `.streamlit/config.toml`, `tests/test_app.py`.
+
+Modèles exportés : `high-demand-classifier` **version 2** (random forest, seuil
+5 227,9 MW, apprentissage du 8 novembre 2024 au 7 décembre 2025, test du 8 décembre 2025
+au 7 décembre 2026, F1 0,884, précision 0,974, rappel 0,809, AUC 0,993) et
+`daily-profile-clusters` **version 1** (k-means k = 2, silhouette 0,408, stabilité 0,995).
+
+**Question 1.** Les trois éléments à examiner d'abord :
+1. **Les dates d'apprentissage et de test** (`train_from` … `test_to`) : le modèle n'a vu
+   que des données jusqu'au 7 décembre 2025. Si la période signalée en mars ressemble peu
+   à ce qu'il a appris (hiver exceptionnellement doux, nouvelle habitude de consommation),
+   il est simplement trop ancien.
+2. **Le seuil** `threshold_mw` (5 227,9 MW) : il **définit** la cible. Si le niveau de
+   consommation a changé (sobriété, nouveaux usages), un jour « fort » d'après ce seuil
+   n'est plus celui que l'utilisateur considère comme fort : les prédictions peuvent être
+   cohérentes avec le modèle et pourtant paraître fausses.
+3. **Les métriques** (F1, précision, rappel) : elles donnent la performance attendue. On
+   recalcule précision et rappel sur les semaines récentes, dont on connaît maintenant la
+   vérité, et on compare. Avec un rappel de 0,81, un jour fort sur cinq était déjà manqué
+   au moment du choix : une erreur isolée n'est pas une panne.
+
+Le `run_id` permet ensuite de retrouver dans MLflow le run complet (matrice de confusion,
+paramètres) pour enquêter.
+
+**Question 2.** `joblib` repose sur `pickle` : charger le fichier peut exécuter n'importe
+quel code qu'il contient. C'est acceptable ici parce que **nous avons produit le fichier
+nous-mêmes**, à partir de notre propre run MLflow, et qu'il arrive dans l'application par
+notre dépôt Git : on sait qui l'a écrit, chaque changement est un commit visible et relu.
+Ce ne serait **pas** acceptable si le fichier venait d'une source non maîtrisée : un
+fichier téléversé par un utilisateur dans l'application, un modèle téléchargé sur Internet,
+une pull request d'un inconnu qui remplace `models/*.joblib`, ou un espace de stockage
+partagé où d'autres peuvent écrire. Dans ces cas, il faut un format qui ne contient pas de
+code (skops avec une liste de types de confiance, comme `TRUSTED_TYPES` au TP4, ou ONNX),
+ou vérifier une empreinte (hash) du fichier avant de le charger.
+
+**Question 3.** Sans `ttl`, `st.cache_data` garde le résultat **tant que le serveur
+Streamlit tourne**. Demain, après le rafraîchissement quotidien et `git pull`, le fichier
+Parquet sur disque est nouveau, mais l'application continue d'afficher la table d'hier :
+mêmes indicateurs, même date dans le bandeau. Pire, l'âge des données est calculé avec
+l'heure actuelle : il augmente chaque heure, et au bout de 72 heures le bandeau devient
+rouge (« le rafraîchissement est peut-être cassé ») alors que les données sont à jour sur
+le disque. Seul un redémarrage (ou *Clear cache*) corrigerait l'affichage. Avec
+`ttl=3600`, la table est relue au plus une heure après la mise à jour.
+
+**Question 4.** Toute la logique (`kpis`, `features`, `monitoring`) est dans `src/` et
+déjà couverte par des tests unitaires rapides (`test_kpis.py`, `test_features.py`,
+`test_monitoring.py`) qui n'ont besoin ni de navigateur ni de Streamlit. L'application
+n'est qu'une couche d'affichage : un simple test de démarrage suffit pour elle, et une
+erreur de calcul est détectée par un test précis, au bon endroit. Si Streamlit est
+remplacé (Dash, une API FastAPI, un rapport, Power BI), on réutilise les **mêmes
+fonctions** : rien n'est à réécrire ni à retester, et chaque outil affiche **les mêmes
+chiffres**, car il n'y a qu'une seule définition de chaque indicateur.
+
+**Question 5.** Dans la copie propre :
+- le **code** vient du dépôt GitHub (`git clone`) : `src/`, `app/`, `.streamlit/` ;
+- les **données** viennent de `data/processed/energy_hourly.parquet`, versionné depuis le
+  TP3 (exception dans `.gitignore`) et mis à jour chaque matin par le workflow
+  *refresh data* ;
+- les **modèles** viennent de `models/*.joblib` et `models/*.json`, copiés hors de MLflow
+  par `export_models` puis commités : l'application n'a pas besoin de `mlflow.db` ;
+- les **paquets** viennent de PyPI : `uv sync` lit `pyproject.toml` et `uv.lock`, installe
+  exactement les versions verrouillées dans un nouveau `.venv` (et la version de Python
+  indiquée par `.python-version`).
+
+**Exercice A.** Dans *Indicators*, cinquième indicateur : **plus longue série de jours de
+forte demande** (`kpis.longest_high_demand_streak`, défini au TP4), **21 jours**, avec sa
+définition dessous : nombre maximal de jours civils consécutifs dont la consommation
+moyenne dépasse le seuil de forte demande (85e centile des moyennes journalières) ; un
+jour manquant interrompt la série.
+
+**Exercice B.** Dans *High-demand day*, un curseur `st.slider` règle le seuil de décision
+(0,05 à 0,95, par défaut 0,5). Une phrase en clair donne la décision (« mercredi 9 décembre
+2026 : jour de forte demande attendu (93 % ≥ 50 %) » en rouge, sinon « jour ordinaire » en
+vert). Une ligne explique le compromis : **baisser** le seuil donne plus d'alertes et
+manque moins de jours forts (rappel plus élevé, plus de fausses alertes) ; **l'augmenter**
+donne des alertes plus sûres mais en manque davantage (précision plus élevée, rappel plus
+faible). Le même seuil ajoute une colonne `high_demand` aux prédictions en lot.
+
+**Exercice C.** Dans *Types of day*, « Type 0 » et « Type 1 » sont remplacés par les noms
+du TP4 (dictionnaire `CLUSTER_NAMES`) : **Winter day (evening peak: heating and
+lighting)** pour le cluster 0 (novembre → avril) et **Summer day (afternoon plateau: air
+conditioning)** pour le cluster 1 (juin → septembre). Les noms apparaissent dans la
+légende des deux graphiques et dans la phrase « 2026-12-08 was a Winter day… ».
+
+**Vérifications.** `ruff check` et `pytest` passent (43 tests). L'application a été
+relancée depuis une copie neuve du dépôt (`git clone` puis `uv sync`) : les quatre onglets
+fonctionnent, sans « No model yet ». Le workflow *refresh data* lancé à la main a commité
+`Refresh data 2026-12-10` ; après `git pull`, le bandeau indique des données jusqu'au
+9 décembre 2026 à 23:00 UTC.
 
 ## Rappel TP0 : `.gitignore`
 
