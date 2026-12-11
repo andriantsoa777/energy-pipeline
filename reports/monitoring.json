@@ -1,9 +1,9 @@
 {
-  "generated_at": "2026-12-10T20:56:11+00:00",
-  "rows": 18454,
+  "generated_at": "2026-12-11T21:59:36+00:00",
+  "rows": 18478,
   "freshness": {
-    "last_timestamp": "2026-12-09T23:00:00+00:00",
-    "age_hours": 21.9,
+    "last_timestamp": "2026-12-10T23:00:00+00:00",
+    "age_hours": 23.0,
     "ok": true
   },
   "completeness": {
@@ -13,49 +13,49 @@
     "ok": true
   },
   "reference_period": [
-    "2025-11-10 00:00:00+00:00",
-    "2025-12-09 23:00:00+00:00"
+    "2025-11-11 00:00:00+00:00",
+    "2025-12-10 23:00:00+00:00"
   ],
   "current_period": [
-    "2026-11-10 00:00:00+00:00",
-    "2026-12-09 23:00:00+00:00"
+    "2026-11-11 00:00:00+00:00",
+    "2026-12-10 23:00:00+00:00"
   ],
   "drift": {
     "consumption_mw": {
-      "score": 0.4316,
+      "score": 0.4289,
       "threshold": 0.1,
       "drifted": true
     },
     "temperature_c": {
-      "score": 0.3841,
+      "score": 0.3407,
       "threshold": 0.1,
       "drifted": true
     },
     "wind_kmh": {
-      "score": 0.3413,
+      "score": 0.3478,
       "threshold": 0.1,
       "drifted": true
     },
     "humidity_pct": {
-      "score": 0.3374,
+      "score": 0.2939,
       "threshold": 0.1,
       "drifted": true
     },
     "solar_mw": {
-      "score": 0.0324,
+      "score": 0.0417,
       "threshold": 0.1,
       "drifted": false
     }
   },
   "classifier_performance": {
     "period": [
-      "2026-11-10",
-      "2026-12-09"
+      "2026-11-11",
+      "2026-12-10"
     ],
     "days": 30,
     "high_demand_days": 4,
-    "predicted_high_demand_days": 3,
-    "precision": 0.6667,
+    "predicted_high_demand_days": 4,
+    "precision": 0.5,
     "recall": 0.5,
     "card_precision": 0.9744,
     "card_recall": 0.8085,
